@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EduTrak — Face Attendance Prototype</title>
+  <style>
+    body{font-family:Inter,system-ui,Segoe UI,Roboto,Arial;margin:18px;background:#f7fafc;color:#0f172a}
+    .card{background:white;border-radius:8px;padding:14px;box-shadow:0 6px 18px rgba(15,23,42,0.06);margin-bottom:12px}
+    button{cursor:pointer}
+    input[type=file]{display:block;margin-top:8px}
+    #video{border-radius:6px;max-width:100%;}
+    .small{font-size:13px;color:#475569}
+    .badge{display:inline-block;padding:4px 8px;border-radius:999px;background:#e6fffa;color:#065f46;font-weight:600;margin-right:6px}
+  </style>
+</head>
+<body>
+  <h1>EduTrak — Face Attendance (Demo)</h1>
+  <p class="small">Client-only demo: face matching runs in your browser. Nothing leaves your device. Use a webcam or upload classroom video/images.</p>
+
+  <div class="card">
+    <h3>1) Enroll students (create face templates)</h3>
+    <p class="small">Enter student name, upload 1-5 clear images of their face and click <strong>Enroll</strong>.</p>
+    <input id="name" placeholder="Student name (e.g., Rohan Sharma)" style="width:60%;padding:8px;border:1px solid #e2e8f0;border-radius:6px" />
+    <input id="images" type="file" accept="image/*" multiple />
+    <div style="margin-top:8px;">
+      <button id="enrollBtn" style="padding:8px 12px;background:#0ea5a4;color:white;border-radius:6px;border:none">Enroll</button>
+      <button id="clearDb" style="padding:8px 12px;background:#ef4444;color:white;border-radius:6px;border:none;margin-left:8px">Clear DB</button>
+    </div>
+    <div id="enrolledList" class="small" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
+    <h3>2) Live recognition (webcam)</h3>
+    <p class="small">Allow webcam access. The system will auto-mark attendance when a known student is seen.</p>
+    <video id="video" width="640" height="480" autoplay muted></video>
+    <div style="margin-top:8px;">
+      <button id="startCam" style="padding:8px 12px;background:#3b82f6;color:white;border-radius:6px;border:none">Start Camera</button>
+      <button id="stopCam" style="padding:8px 12px;background:#64748b;color:white;border-radius:6px;border:none;margin-left:8px">Stop Camera</button>
+      <label style="margin-left:12px" class="small">Recognition threshold:</label>
+      <input id="threshold" type="range" min="0.3" max="0.8" step="0.01" value="0.5" style="vertical-align:middle" />
+      <span id="thVal" class="small">0.50</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>3) Attendance</h3>
+    <p class="small">Auto-marked when face is recognized. You can export CSV.</p>
+    <div style="margin-top:8px">
+      <button id="exportCsv" style="padding:8px 12px;background:#10b981;color:white;border-radius:6px;border:none">Export CSV</button>
+      <button id="resetAtt" style="padding:8px 12px;background:#f97316;color:white;border-radius:6px;border:none;margin-left:8px">Reset Attendance</button>
+    </div>
+    <div id="attendanceList" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card small">
+    <strong>Notes:</strong>
+    <ul>
+      <li>Face matching uses <code>face-api.js</code> models loaded from a CDN — you'll be prompted to download a few MBs the first time.</li>
+      <li>This is a demo — for production we recommend a server-side pipeline, consent forms, and secure storage &amp; GDPR/Indian privacy compliance.</li>
+    </ul>
+  </div>
+
+  <!-- face-api.js from CDN -->
+  <script defer src="https://unpkg.com/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  <script>
+    // Quick helper UI utilities
+    const $ = sel => document.querySelector(sel);
+    const byId = id => document.getElementById(id);
+    const enrolledKey = 'edutrak_face_db_v1';
+    const attendanceKey = 'edutrak_attendance_v1';
+
+    let labeledDescriptors = []; // in-memory templates
+    let faceMatcher = null;
+    let running = false;
+    let videoStream = null;
+    let modelsLoaded = false;
+
+    async function loadModels(){
+      const MODEL_URL = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@master/weights';
+      await faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL);
+      await faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL);
+      await faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL);
+      modelsLoaded = true;
+      console.log('models loaded');
+      renderEnrolledList();
+    }
+
+    // persistence: store labeled descriptors in localStorage (as Float32Arrays -> arrays)
+    function saveDB(){
+      const toStore = labeledDescriptors.map(ld => ({
+        label: ld.label,
+        descriptors: ld.descriptors.map(d => Array.from(d))
+      }));
+      localStorage.setItem(enrolledKey, JSON.stringify(toStore));
+      renderEnrolledList();
+    }
+    function loadDB(){
+      const raw = localStorage.getItem(enrolledKey);
+      if(!raw) return [];
+      try{
+        const parsed = JSON.parse(raw);
+        labeledDescriptors = parsed.map(p => ({
+          label: p.label,
+          descriptors: p.descriptors.map(arr => new Float32Array(arr))
+        }));
+        faceMatcher = new faceapi.FaceMatcher(labeledDescriptors.map(ld => new faceapi.LabeledFaceDescriptors(ld.label, ld.descriptors)), parseFloat($('#threshold').value));
+      }catch(e){ console.warn('load db err', e); }
+    }
+    function clearDB(){ localStorage.removeItem(enrolledKey); labeledDescriptors = []; faceMatcher = null; renderEnrolledList(); renderAttendance(); }
+
+    function renderEnrolledList(){
+      loadDB();
+      const el = $('#enrolledList');
+      if(labeledDescriptors.length===0){ el.innerHTML = '<div class="small">No students enrolled yet</div>'; return; }
+      el.innerHTML = labeledDescriptors.map(ld => `<div class="small"><span class="badge">${ld.label}</span> ${ld.descriptors.length} images</div>`).join('');
+    }
+
+    // Enrollment: detect face descriptors from uploaded images
+    async function enrollName(name, files){
+      if(!modelsLoaded){ alert('Models not loaded yet — please wait a moment'); return; }
+      if(!name || files.length===0) { alert('Enter name and upload images'); return; }
+      const descriptors = [];
+      for(const f of files){
+        const img = await faceapi.bufferToImage(f);
+        const det = await faceapi.detectSingleFace(img).withFaceLandmarks().withFaceDescriptor();
+        if(!det){ console.warn('no face in', f.name); continue; }
+        descriptors.push(det.descriptor);
+      }
+      if(descriptors.length===0) { alert('No faces detected in uploaded images — try clearer photos'); return; }
+      labeledDescriptors.push({ label: name, descriptors });
+      saveDB();
+      // rebuild matcher
+      faceMatcher = new faceapi.FaceMatcher(labeledDescriptors.map(ld => new faceapi.LabeledFaceDescriptors(ld.label, ld.descriptors)), parseFloat($('#threshold').value));
+      alert(`Enrolled ${name} with ${descriptors.length} images`);
+    }
+
+    // Attendance persistence
+    function getAttendance(){ const raw = sessionStorage.getItem(attendanceKey); return raw ? JSON.parse(raw) : []; }
+    function saveAttendance(arr){ sessionStorage.setItem(attendanceKey, JSON.stringify(arr)); renderAttendance(); }
+    function markPresent(label){
+      const att = getAttendance();
+      if(att.find(a=>a.label===label)) return; // already present
+      att.push({ label, ts: Date.now() });
+      saveAttendance(att);
+    }
+    function resetAttendance(){ sessionStorage.removeItem(attendanceKey); renderAttendance(); }
+    function exportCSV(){
+      const att = getAttendance();
+      if(att.length===0){ alert('No attendance to export'); return; }
+      let csv = 'Name,Timestamp\\n' + att.map(a => `${a.label},${new Date(a.ts).toLocaleString()}`).join('\\n');
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = 'attendance.csv'; a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function renderAttendance(){
+      const el = $('#attendanceList');
+      const att = getAttendance();
+      if(att.length===0){ el.innerHTML = '<div class="small">No one marked present yet</div>'; return; }
+      el.innerHTML = att.map(a => `<div class="small">${a.label} — ${new Date(a.ts).toLocaleTimeString()}</div>`).join('');
+    }
+
+    // Webcam live recognition loop
+    async function startCamera(){
+      if(running) return;
+      if(!modelsLoaded) await loadModels();
+      loadDB();
+      try{
+        videoStream = await navigator.mediaDevices.getUserMedia({ video: true, audio:false });
+        $('#video').srcObject = videoStream;
+        running = true;
+        recogniseLoop();
+      }catch(e){ alert('Camera permission denied or no camera available'); console.error(e); }
+    }
+    function stopCamera(){
+      running = false;
+      if(videoStream){ videoStream.getTracks().forEach(t=>t.stop()); videoStream = null; $('#video').srcObject = null; }
+    }
+
+    async function recogniseLoop(){
+      const video = $('#video');
+      const canvas = faceapi.createCanvasFromMedia(video);
+      canvas.style.position = 'absolute'; canvas.style.left = video.offsetLeft + 'px'; canvas.style.top = video.offsetTop + 'px';
+      if(!document.body.contains(canvas)) document.body.appendChild(canvas);
+      const displaySize = { width: video.videoWidth, height: video.videoHeight };
+      faceapi.matchDimensions(canvas, displaySize);
+      while(running){
+        try{
+          const detections = await faceapi.detectAllFaces(video).withFaceLandmarks().withFaceDescriptors();
+          const resized = faceapi.resizeResults(detections, displaySize);
+          canvas.getContext('2d').clearRect(0,0,canvas.width, canvas.height);
+          if(faceMatcher && resized.length>0){
+            resized.forEach(d => {
+              const best = faceMatcher.findBestMatch(d.descriptor);
+              const box = d.detection.box;
+              const ctx = canvas.getContext('2d');
+              ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2; ctx.strokeRect(box.x, box.y, box.width, box.height);
+              ctx.fillStyle = '#10b981'; ctx.font = '16px sans-serif';
+              ctx.fillText(best.toString(), box.x, box.y-6);
+              if(!best.label.includes('unknown') && best.distance <= parseFloat($('#threshold').value)){
+                markPresent(best.label);
+              }
+            });
+          } else {
+            // no matcher yet
+          }
+        }catch(e){ console.error('loop err', e); }
+        await new Promise(r => setTimeout(r, 500)); // 2 fps
+      }
+      // cleanup canvas after stop
+      document.querySelectorAll('canvas').forEach(c=>c.remove());
+    }
+
+    // UI wiring
+    document.addEventListener('DOMContentLoaded', async ()=>{
+      $('#enrollBtn').onclick = async ()=>{
+        const name = $('#name').value.trim();
+        const files = $('#images').files;
+        await enrollName(name, files);
+        $('#name').value=''; $('#images').value='';
+      };
+      $('#clearDb').onclick = ()=>{ if(confirm('Clear enrolled students?')) clearDB(); };
+
+      $('#startCam').onclick = startCamera;
+      $('#stopCam').onclick = stopCamera;
+      $('#threshold').oninput = ()=>{ $('#thVal').innerText = parseFloat($('#threshold').value).toFixed(2); if(faceMatcher){ faceMatcher = new faceapi.FaceMatcher(labeledDescriptors.map(ld => new faceapi.LabeledFaceDescriptors(ld.label, ld.descriptors)), parseFloat($('#threshold').value)); } };
+
+      $('#exportCsv').onclick = exportCSV;
+      $('#resetAtt').onclick = ()=>{ if(confirm('Reset attendance?')) resetAttendance(); };
+
+      // load models in background
+      loadModels().catch(e=>console.error(e));
+      loadDB();
+      renderAttendance();
+    });
+  </script>
+</body>
+</html>

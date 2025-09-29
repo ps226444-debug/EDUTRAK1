@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Student</title></head><body style="font-family:Arial;margin:16px">
+<h1>Student Dashboard (Demo)</h1>
+<div style="background:#fff;padding:12px;border-radius:8px;max-width:720px">
+  <p>View your attendance summary (from sessionStorage)</p>
+  <button id="load" style="padding:8px;background:#10b981;color:#fff;border:none;border-radius:6px">Load My Attendance</button>
+  <div id="out" style="margin-top:12px"></div>
+</div>
+<script>
+  document.getElementById('load').onclick = ()=>{
+    const att = JSON.parse(sessionStorage.getItem('edutrak_attendance_v1')||'[]');
+    const counts = {};
+    att.forEach(a=> counts[a.label] = (counts[a.label]||0)+1);
+    // For demo assume current student's name is 'Student A'
+    const me = 'Student A';
+    const value = counts[me] || 0;
+    document.getElementById('out').innerHTML = `<div>${me} attended ${value} classes (demo)</div>`;
+  }
+</script>
+</body></html>
